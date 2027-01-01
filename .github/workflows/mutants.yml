@@ -1,0 +1,98 @@
+name: Mutation Testing
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Sunday 04:00 UTC mutation audit on core pure-Rust crates.
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: distill-core
+            shard: "0/2"
+          - crate: distill-core
+            shard: "1/2"
+          - crate: distill-verify
+            shard: "0/2"
+          - crate: distill-verify
+            shard: "1/2"
+          - crate: distill-export
+            shard: "0/1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-mutants
+
+      - name: Run cargo-mutants on ${{ matrix.crate }} (shard ${{ matrix.shard }})
+        run: |
+          set +e
+          cargo mutants \
+            --cargo-arg=--locked \
+            -p "${{ matrix.crate }}" \
+            --shard "${{ matrix.shard }}" \
+            --jobs 2 \
+            --timeout 45
+          rc=$?
+          {
+            echo "### Mutation Testing: \`${{ matrix.crate }}\` (shard \`${{ matrix.shard }}\`)"
+            if [ -f mutants.out/outcomes.json ]; then
+              python3 - <<'PY'
+          import json
+
+          data = json.load(open("mutants.out/outcomes.json", encoding="utf-8"))
+          outcomes = data.get("outcomes", [])
+          counts: dict[str, int] = {}
+          missed: list[str] = []
+          timed_out: list[str] = []
+          for o in outcomes:
+              s = o.get("summary", "Unknown")
+              counts[s] = counts.get(s, 0) + 1
+              sc = o.get("scenario")
+              if isinstance(sc, dict) and "Mutant" in sc:
+                  m = sc["Mutant"]
+                  loc = f"`{m.get('file', '?')}:{m.get('span', {}).get('start', {}).get('line', '?')}` — {m.get('name', '?')}"
+                  if s == "MissedMutant":
+                      missed.append(loc)
+                  elif s == "Timeout":
+                      timed_out.append(loc)
+          caught = counts.get("CaughtMutant", 0)
+          missed_n = counts.get("MissedMutant", 0)
+          denom = caught + missed_n
+          rate = (100.0 * caught / denom) if denom else 100.0
+          print(f"- **Kill rate**: {rate:.1f}% ({caught}/{denom})")
+          for k, v in sorted(counts.items()):
+              print(f"- **{k}**: {v}")
+          if missed:
+              print("\n#### Top Missed Mutants (first 25)")
+              for item in missed[:25]:
+                  print(f"- {item}")
+          if timed_out:
+              print("\n#### Timed-Out Mutants (first 10)")
+              for item in timed_out[:10]:
+                  print(f"- {item}")
+          PY
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Exit 0 = all caught, 2 = missed mutants, 3 = timeouts; only fail on real harness/build errors.
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+            exit "$rc"
+          fi
